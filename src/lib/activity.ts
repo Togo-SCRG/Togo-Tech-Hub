@@ -103,6 +103,24 @@ const LOGGED_TOGETHER_MS = 5 * 60 * 1000;
 const sameText = (a?: string | null, b?: string | null) => (a ?? "").trim() === (b ?? "").trim();
 
 /**
+ * Whether a time entry was saved by the Log Update form together with an
+ * update — the same rule the history uses to show the two as one row. The edit
+ * form uses it to find the time it should change rather than add to.
+ */
+export function wasLoggedTogether(
+  update: { userId: string; date: string; update: string; createdAt: string },
+  entry: { userId: string; date: string; note?: string | null; createdAt?: string | null }
+): boolean {
+  return (
+    update.userId === entry.userId &&
+    update.date.slice(0, 10) === entry.date.slice(0, 10) &&
+    sameText(update.update, entry.note) &&
+    !!entry.createdAt &&
+    Math.abs(Date.parse(update.createdAt) - Date.parse(entry.createdAt)) <= LOGGED_TOGETHER_MS
+  );
+}
+
+/**
  * Folds each time entry that the Log Update form saved alongside an update
  * into that update, so one save is one history row: same person, same day,
  * same text (the form uses the update as the entry's note), written within a

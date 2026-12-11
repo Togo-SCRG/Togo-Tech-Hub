@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { IntentLink } from "@/components/ui/IntentLink";
 import { Clock, GripVertical, ListTodo, SearchX, Trash2, X, Zap } from "lucide-react";
@@ -40,11 +40,36 @@ export interface TaskRow {
   updateCount: number;
   entryCount: number;
   lastActivity: string | null;
+  /** When the task was added — its declared row, or the first work logged against it (ISO timestamp). */
+  createdAt: string | null;
   /** Most recent update text, as a one-line reminder of what the task involves. */
   latestNote: string | null;
 }
 
 type SortKey = "name" | "people" | "time" | "entries" | "activity" | "status";
+
+// The list's natural order before any column sort — the same choices as the
+// projects list, with newest-added first as the default.
+type OrderMode = "added" | "recent" | "name" | "custom";
+const ORDER_MODES: { value: OrderMode; label: string }[] = [
+  { value: "added", label: "Newest first" },
+  { value: "recent", label: "Recently active" },
+  { value: "name", label: "Name (A–Z)" },
+  { value: "custom", label: "Custom order" },
+];
+const ORDER_MODE_KEY = "tasks-order-mode";
+
+/** Newest first by a date/timestamp string; rows without one go last. */
+function newestFirst<T>(items: T[], at: (item: T) => string | null): T[] {
+  return [...items].sort((a, b) => {
+    const x = at(a);
+    const y = at(b);
+    if (x === y) return 0;
+    if (!x) return 1;
+    if (!y) return -1;
+    return x < y ? 1 : -1;
+  });
+}
 
 /**
  * Same shape, and the same width strategy, as the projects table: the name
@@ -112,6 +137,7 @@ export function TasksView({
   const [personFilter, setPersonFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
   const [scope, setScope] = useState<"all" | "mine">("all");
+  const [orderMode, setOrderMode] = useState<OrderMode>("added");
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -162,7 +188,31 @@ export function TasksView({
     [tasks, currentUser?.id]
   );
 
-  const { sorted, sort, toggle } = useSort<TaskRow, SortKey>(filtered, {
+  // Read after mount so server and client render the same markup first.
+  useEffect(() => {
+    try {
+      const stored = localStorage.getItem(ORDER_MODE_KEY);
+      if (ORDER_MODES.some((m) => m.value === stored)) setOrderMode(stored as OrderMode);
+    } catch {
+      // Storage blocked — "Newest first" for this visit.
+    }
+  }, []);
+
+  // Manual order, like the projects table — a local display preference only.
+  const { ordered, dragHandleProps, dropTargetProps, draggedId } = useDragReorder(
+    filtered,
+    (t) => t.name,
+    "tasks-order"
+  );
+
+  const base = useMemo(() => {
+    if (orderMode === "custom") return ordered;
+    if (orderMode === "added") return newestFirst(filtered, (t) => t.createdAt);
+    if (orderMode === "recent") return newestFirst(filtered, (t) => t.lastActivity);
+    return [...filtered].sort((a, b) => a.name.localeCompare(b.name));
+  }, [orderMode, ordered, filtered]);
+
+  const { sorted, sort, toggle, clear: clearSort } = useSort<TaskRow, SortKey>(base, {
     name: (t) => t.name,
     people: (t) => t.people.length,
     time: (t) => t.totalMinutes,
@@ -171,18 +221,21 @@ export function TasksView({
     status: (t) => t.status,
   });
 
-  // Manual order, like the projects table — a local display preference only, and
-  // only available when no column sort is overriding it.
-  const reorderable = sort.key === null;
-  const { ordered, dragHandleProps, dropTargetProps, draggedId } = useDragReorder(
-    sorted,
-    (t) => t.name,
-    "tasks-order"
-  );
+  // Dragging only applies in the custom order with no column sort overriding it.
+  const reorderable = orderMode === "custom" && sort.key === null;
 
-  const { page, setPage, pageSize, setPageSize, totalPages, totalItems, paged } = usePagination(
-    reorderable ? ordered : sorted
-  );
+  const { page, setPage, pageSize, setPageSize, totalPages, totalItems, paged } = usePagination(sorted);
+
+  function changeOrderMode(next: OrderMode) {
+    setOrderMode(next);
+    clearSort();
+    setPage(1);
+    try {
+      localStorage.setItem(ORDER_MODE_KEY, next);
+    } catch {
+      // Not remembered across visits, but applied for this one.
+    }
+  }
 
   const allOnPageSelected = paged.length > 0 && paged.every((t) => selected.has(t.name));
   const someOnPageSelected = paged.some((t) => selected.has(t.name)) && !allOnPageSelected;
@@ -388,6 +441,19 @@ export function TasksView({
             </div>
 
             <div className="ml-auto flex items-center gap-2">
+              <Select
+                value={orderMode}
+                onChange={(e) => changeOrderMode(e.target.value as OrderMode)}
+                aria-label="Order tasks by"
+                title="Order tasks by"
+                className="w-auto"
+              >
+                {ORDER_MODES.map((m) => (
+                  <option key={m.value} value={m.value}>
+                    {m.label}
+                  </option>
+                ))}
+              </Select>
               <ViewToggle value={view} onChange={setView} />
               {view === "table" && (
                 <ColumnsMenu columns={TOGGLEABLE_COLUMNS} visible={columnVisibility} onToggle={toggleColumn} />
@@ -505,7 +571,11 @@ export function TasksView({
                           </span>
                         ) : (
                           <span
-                            title="Clear the column sort to reorder rows manually"
+                            title={
+                              orderMode === "custom"
+                                ? "Clear the column sort to reorder rows manually"
+                                : "Switch to Custom order to reorder rows manually"
+                            }
                             className="inline-flex text-togo-border"
                           >
                             <GripVertical size={14} />

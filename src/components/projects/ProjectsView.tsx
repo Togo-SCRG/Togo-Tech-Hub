@@ -61,6 +61,8 @@ interface ProjectSummary {
   blockerCount: number;
   /** When anything last happened on the project (ISO timestamp) — including its creation — or null. */
   lastActivity: string | null;
+  /** When the project was added — the earliest moment it appears anywhere (ISO timestamp), or null. */
+  createdAt: string | null;
   /** Free-text target date, e.g. "End of Q3". */
   timeline: string | null;
   weeklyHourCap: number | null;
@@ -69,16 +71,32 @@ interface ProjectSummary {
 
 type SortKey = "name" | "team" | "time" | "blockers" | "timeline" | "status";
 
-// The list's natural order, before any column-header sort. "Most recent" is the
-// default because the projects people open this page for are the live ones;
-// A–Z is for finding one by name, and "Custom" is the drag-to-reorder order.
-type OrderMode = "recent" | "name" | "custom";
+// The list's natural order, before any column-header sort. "Newest first" (by
+// date added) is the default, so a project that was just set up is at the top;
+// "Recently active" puts the live ones first, A–Z is for finding one by name,
+// and "Custom" is the drag-to-reorder order.
+type OrderMode = "added" | "recent" | "name" | "custom";
 const ORDER_MODES: { value: OrderMode; label: string }[] = [
-  { value: "recent", label: "Most recent" },
+  { value: "added", label: "Newest first" },
+  { value: "recent", label: "Recently active" },
   { value: "name", label: "Name (A–Z)" },
   { value: "custom", label: "Custom order" },
 ];
-const ORDER_MODE_KEY = "projects-order-mode";
+// Versioned: the default changed from "recent" to "added", and a stored
+// "recent" from before would otherwise keep people on the old order.
+const ORDER_MODE_KEY = "projects-order-mode-v2";
+
+/** Newest first by an ISO timestamp; rows without one go last. Stable, so ties keep their incoming (A–Z) order. */
+function newestFirst<T>(items: T[], at: (item: T) => string | null): T[] {
+  return [...items].sort((a, b) => {
+    const x = at(a);
+    const y = at(b);
+    if (x === y) return 0;
+    if (!x) return 1;
+    if (!y) return -1;
+    return x < y ? 1 : -1;
+  });
+}
 
 export function ProjectsView({
   projects,
@@ -100,7 +118,7 @@ export function ProjectsView({
   const router = useRouter();
   const toast = useToast();
   const { view, setView, toggleView } = useViewMode("projects-view");
-  const [orderMode, setOrderMode] = useState<OrderMode>("recent");
+  const [orderMode, setOrderMode] = useState<OrderMode>("added");
   const [engineerFilter, setEngineerFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
   const [search, setSearch] = useState("");
@@ -149,7 +167,7 @@ export function ProjectsView({
       const stored = localStorage.getItem(ORDER_MODE_KEY);
       if (ORDER_MODES.some((m) => m.value === stored)) setOrderMode(stored as OrderMode);
     } catch {
-      // Storage blocked — "Most recent" for this visit.
+      // Storage blocked — "Newest first" for this visit.
     }
   }, []);
 
@@ -231,22 +249,19 @@ export function ProjectsView({
     `projects-order:${currentUser?.id ?? "anon"}`
   );
 
-  // Newest activity first, to the moment — so a project created just now is at
-  // the top. Projects arrive A–Z, so the stable sort leaves exact ties (and
-  // ones with no activity at all, which go last) in alphabetical order.
-  const recentProjects = useMemo(
-    () =>
-      [...filteredProjects].sort((a, b) => {
-        if (a.lastActivity === b.lastActivity) return 0;
-        if (!a.lastActivity) return 1;
-        if (!b.lastActivity) return -1;
-        return a.lastActivity < b.lastActivity ? 1 : -1;
-      }),
-    [filteredProjects]
-  );
+  // Projects arrive A–Z, so exact ties (and ones with no timestamp at all,
+  // which go last) stay in alphabetical order.
+  const addedProjects = useMemo(() => newestFirst(filteredProjects, (p) => p.createdAt), [filteredProjects]);
+  const recentProjects = useMemo(() => newestFirst(filteredProjects, (p) => p.lastActivity), [filteredProjects]);
 
   const baseProjects =
-    orderMode === "custom" ? orderedProjects : orderMode === "recent" ? recentProjects : filteredProjects;
+    orderMode === "custom"
+      ? orderedProjects
+      : orderMode === "added"
+        ? addedProjects
+        : orderMode === "recent"
+          ? recentProjects
+          : filteredProjects;
 
   const { sorted: sortedProjects, sort, toggle, clear: clearSort } = useSort<ProjectSummary, SortKey>(baseProjects, {
     name: (p) => p.name,

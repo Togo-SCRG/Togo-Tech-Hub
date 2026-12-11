@@ -68,13 +68,15 @@ export default async function ProjectsPage() {
       participants: Map<string, Participant>;
       totalMinutes: number;
       lastActivity: string | null;
+      /** When the project first appeared anywhere (ISO timestamp) — its "date added". */
+      createdAt: string | null;
       blockerCount: number;
     }
   >();
 
   function getProject(name: string) {
     if (!projects.has(name)) {
-      projects.set(name, { participants: new Map(), totalMinutes: 0, lastActivity: null, blockerCount: 0 });
+      projects.set(name, { participants: new Map(), totalMinutes: 0, lastActivity: null, createdAt: null, blockerCount: 0 });
     }
     return projects.get(name)!;
   }
@@ -84,12 +86,21 @@ export default async function ProjectsPage() {
   // fell back to A–Z, so a project created a minute ago could land mid-list.
   // Everything is normalised to an ISO timestamp so the sources compare
   // fairly; a source with only a date counts from that day's start.
-  function touch(entry: { lastActivity: string | null }, at: string | null | undefined) {
+  //
+  // The earliest of those same moments is the project's "date added", which
+  // drives the default "Newest first" order. The earliest rather than the
+  // settings row's own timestamp, because an older project can get its settings
+  // row long after it started (the first time someone sets its status).
+  function touch(
+    entry: { lastActivity: string | null; createdAt: string | null },
+    at: string | null | undefined
+  ) {
     if (!at) return;
     const time = new Date(at);
     if (Number.isNaN(time.getTime())) return;
     const iso = time.toISOString();
     if (!entry.lastActivity || iso > entry.lastActivity) entry.lastActivity = iso;
+    if (!entry.createdAt || iso < entry.createdAt) entry.createdAt = iso;
   }
 
   // A project can exist with no assignees/updates/time yet (freshly created
@@ -115,6 +126,7 @@ export default async function ProjectsPage() {
     // Being assigned, or a status change, counts as activity — it's also what
     // puts a just-created project at the top before anyone has logged on it.
     touch(entry, mp.updated_at ?? mp.created_at);
+    if (mp.updated_at && mp.created_at) touch(entry, mp.created_at);
     if (mp.profiles) {
       entry.participants.set(mp.user_id, {
         userId: mp.user_id,
@@ -168,6 +180,7 @@ export default async function ProjectsPage() {
         totalMinutes: data.totalMinutes,
         blockerCount: data.blockerCount,
         lastActivity: data.lastActivity,
+        createdAt: data.createdAt,
         timeline: settings?.timeline ?? null,
         weeklyHourCap: settings?.weekly_hour_cap ?? null,
         status: settings?.status || participants[0]?.status || "Not Started",
