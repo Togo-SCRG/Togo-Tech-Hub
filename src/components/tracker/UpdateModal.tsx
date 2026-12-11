@@ -13,7 +13,8 @@ import { normaliseWorkType, type WorkType } from "@/lib/workType";
 import { Button } from "@/components/ui/Button";
 import { useToast } from "@/components/ui/Toast";
 import { STATUS_OPTIONS, cn, formatMinutes, toDateInputValue } from "@/lib/utils";
-import type { CurrentUser, DailyUpdateItem, MemberItem } from "@/types";
+import { wasLoggedTogether } from "@/lib/activity";
+import type { CurrentUser, DailyUpdateItem, MemberItem, TimeEntryItem } from "@/types";
 
 /** Quick picks for Time spent, in minutes. */
 const TIME_PRESETS = [30, 60, 120, 240, 480];
@@ -65,6 +66,11 @@ export function UpdateModal({
   // Time spent on a project, logged as a time entry alongside the update.
   const [hours, setHours] = useState("");
   const [minutes, setMinutes] = useState("");
+  // When editing: the time entry that was logged with this update, if any. Its
+  // hours fill the field, and saving changes that entry rather than adding
+  // another — which would count the same time twice.
+  const [linkedEntry, setLinkedEntry] = useState<TimeEntryItem | null>(null);
+  const [loadingTime, setLoadingTime] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
@@ -96,9 +102,45 @@ export function UpdateModal({
     }
     setHours("");
     setMinutes("");
+    setLinkedEntry(null);
     setError(null);
     syncedProject.current = editingUpdate?.project ?? null;
   }, [editingUpdate, open, currentUser.id, defaultDate]);
+
+  // Find the time logged with the update being edited, and show it.
+  useEffect(() => {
+    if (!open || !editingUpdate) return;
+    const day = toDateInputValue(editingUpdate.date);
+    const params = new URLSearchParams({
+      userId: editingUpdate.userId,
+      project: editingUpdate.project,
+      from: day,
+      to: day,
+    });
+
+    let cancelled = false;
+    setLoadingTime(true);
+    fetch(`/api/time-entries?${params}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled) return;
+        const entries = (data?.entries ?? []) as TimeEntryItem[];
+        const match = entries.find((t) => wasLoggedTogether(editingUpdate, t)) ?? null;
+        setLinkedEntry(match);
+        if (match) {
+          setHours(String(Math.floor(match.durationMinutes / 60)));
+          setMinutes(String(match.durationMinutes % 60));
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoadingTime(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [editingUpdate, open]);
 
   // Picking a project pulls that project's current status into the field, so it
   // opens showing where the project actually stands rather than a default.
@@ -132,6 +174,9 @@ export function UpdateModal({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    // Still looking up the time logged with this update — saving now could add
+    // it a second time.
+    if (showTime && loadingTime) return;
     setError(null);
 
     const logsTime = showTime && durationMinutes > 0;
@@ -165,23 +210,46 @@ export function UpdateModal({
 
       // The update is saved by now, so a failed time entry is reported rather
       // than kept open — saving again would log the update twice.
-      if (logsTime) {
-        const timeRes = await fetch(`/api/time-entries`, {
+      //
+      // Editing changes the time logged with the update (kept in step with the
+      // update's day, project and text, so history still shows them as one row),
+      // removes it when the field is cleared, or adds it if there was none.
+      let timeRes: Response | null = null;
+      if (showTime && linkedEntry) {
+        if (logsTime) {
+          timeRes = await fetch(`/api/time-entries/${linkedEntry.id}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ project, date, durationMinutes, note: update }),
+          });
+        } else {
+          timeRes = await fetch(`/api/time-entries/${linkedEntry.id}`, { method: "DELETE" });
+        }
+      } else if (logsTime) {
+        timeRes = await fetch(`/api/time-entries`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ userId, project, workType: "project", phase: "", date, durationMinutes, note: update }),
         });
-        if (!timeRes.ok) {
-          const data = await timeRes.json().catch(() => ({}));
-          toast.error(`Update logged, but the time wasn't — ${data.error || "add it from the project's time tracker."}`);
-          onSaved();
-          onClose();
-          return;
-        }
+      }
+      if (timeRes && !timeRes.ok) {
+        const data = await timeRes.json().catch(() => ({}));
+        toast.error(
+          `Update ${editingUpdate ? "saved" : "logged"}, but the time wasn't — ${
+            data.error || "change it from the project's time tracker."
+          }`
+        );
+        onSaved();
+        onClose();
+        return;
       }
 
       toast.success(
-        editingUpdate ? "Update saved." : logsTime ? `Update logged, with ${formatMinutes(durationMinutes)} on ${project.trim()}.` : "Update logged."
+        editingUpdate
+          ? logsTime
+            ? `Update saved, with ${formatMinutes(durationMinutes)} on ${project.trim()}.`
+            : "Update saved."
+          : logsTime ? `Update logged, with ${formatMinutes(durationMinutes)} on ${project.trim()}.` : "Update logged."
       );
       onSaved();
       onClose();
@@ -210,9 +278,9 @@ export function UpdateModal({
   }
 
   const canPickMember = allowMemberPick && !editingUpdate;
-  // New project updates only: editing an update would log its time a second
-  // time, and a task's time isn't project time.
-  const showTime = workType === "project" && !editingUpdate;
+  // Project updates only — a task's time isn't project time. When editing, it
+  // shows the time logged with the update, and changes that entry on save.
+  const showTime = workType === "project";
   const durationMinutes = Math.round((Number(hours) || 0) * 60 + (Number(minutes) || 0));
   // A row with no project and no text is noise in the tracker, so the save
   // button stays disabled until there's something worth recording.
@@ -322,7 +390,17 @@ export function UpdateModal({
 
         {showTime && (
           <div>
-            <Label hint="Optional — added to the project's logged time">Time spent</Label>
+            <Label
+              hint={
+                loadingTime
+                  ? "Loading…"
+                  : editingUpdate && linkedEntry
+                    ? "Logged with this update — clear it to remove the time"
+                    : "Optional — added to the project's logged time"
+              }
+            >
+              Time spent
+            </Label>
             <div className="flex flex-wrap items-center gap-3">
               {/* One box reading "2 h 30 m", not two full-width fields: it's a
                   single value, and the presets beside it cover most days. */}
@@ -449,7 +527,7 @@ export function UpdateModal({
             </Button>
             <Button
               type="submit"
-              disabled={saving || !canSave}
+              disabled={saving || !canSave || (showTime && loadingTime)}
               title={canSave ? "Save (Ctrl+Enter)" : "Add a project and an update first"}
             >
               {saving ? "Saving..." : editingUpdate ? "Save changes" : "Log update"}
