@@ -3,7 +3,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { IntentLink } from "@/components/ui/IntentLink";
 import { useRouter } from "next/navigation";
-import { AlertTriangle, CalendarDays, Check, FolderPlus, GripVertical, SearchX, Timer, Trash2, X } from "lucide-react";
+import { AlertTriangle, CalendarDays, Check, FolderPlus, GripVertical, Pin, SearchX, Timer, Trash2, X } from "lucide-react";
 import { Avatar } from "@/components/ui/Avatar";
 import { Button } from "@/components/ui/Button";
 import { StatusBadge } from "@/components/ui/StatusBadge";
@@ -27,7 +27,7 @@ import { useToast } from "@/components/ui/Toast";
 import { ColumnsMenu } from "@/components/ui/ColumnsMenu";
 import { cn, formatMinutes, statusHex, STATUS_OPTIONS } from "@/lib/utils";
 import { usePagination } from "@/lib/usePagination";
-import { useDragReorder } from "@/lib/useDragReorder";
+import { applyOrder, moveInOrder, pinnedFirst, useListPrefs } from "@/lib/useListPrefs";
 import { useSort } from "@/lib/useSort";
 import { useHotkeys } from "@/lib/useHotkeys";
 import { useViewMode } from "@/lib/useViewMode";
@@ -243,10 +243,18 @@ export function ProjectsView({
     });
   }, [filteredProjects, canBulk]);
 
-  const { ordered: orderedProjects, dragHandleProps, dropTargetProps, draggedId } = useDragReorder(
-    filteredProjects,
-    (p) => p.name,
-    `projects-order:${currentUser?.id ?? "anon"}`
+  // Each person's pins and drag order, kept on their account (migration 052).
+  const { pinned, order: customOrder, togglePin, setOrder: setCustomOrder } = useListPrefs(
+    "projects",
+    currentUser?.id
+  );
+  const pinnedSet = useMemo(() => new Set(pinned), [pinned]);
+  const [draggedId, setDraggedId] = useState<string | null>(null);
+  const [dropTargetId, setDropTargetId] = useState<string | null>(null);
+
+  const orderedProjects = useMemo(
+    () => applyOrder(filteredProjects, (p) => p.name, customOrder),
+    [filteredProjects, customOrder]
   );
 
   // Projects arrive A–Z, so exact ties (and ones with no timestamp at all,
@@ -272,6 +280,13 @@ export function ProjectsView({
     status: (p) => p.status,
   });
 
+  // Pinned projects always lead, whatever the order or column sort; within the
+  // pinned group (and the rest) that order still applies.
+  const displayedProjects = useMemo(
+    () => pinnedFirst(sortedProjects, (p) => p.name, pinned),
+    [sortedProjects, pinned]
+  );
+
   const {
     page,
     setPage,
@@ -280,7 +295,7 @@ export function ProjectsView({
     totalPages,
     totalItems,
     paged: pagedProjects,
-  } = usePagination(sortedProjects);
+  } = usePagination(displayedProjects);
 
   const totalMinutes = useMemo(
     () => filteredProjects.reduce((sum, p) => sum + p.totalMinutes, 0),
@@ -306,9 +321,94 @@ export function ProjectsView({
     }
   }
 
-  // Drag-to-reorder only makes sense in the custom order — a column sort or one
-  // of the automatic orders would override it, so the handles are inert then.
-  const reorderable = orderMode === "custom" && sort.key === null;
+  // Rows can be dragged in any order mode; dropping one switches the list to
+  // Custom order, starting from what was on screen. Only a column sort, which
+  // would immediately override the move, turns the handles off.
+  const reorderable = sort.key === null;
+
+  function moveProject(fromId: string, toId: string) {
+    // Pinned rows stay above the rest, so a row moves within its own group —
+    // pinning is what moves it between them.
+    if (fromId === toId || pinnedSet.has(fromId) !== pinnedSet.has(toId)) return;
+    const next = moveInOrder(
+      projects.map((p) => p.name),
+      customOrder,
+      displayedProjects.map((p) => p.name),
+      fromId,
+      toId
+    );
+    if (!next) return;
+    setCustomOrder(next);
+    // Not changeOrderMode: there's no column sort to clear, and jumping back to
+    // page 1 after a drop on page 2 would lose the row just moved.
+    if (orderMode !== "custom") {
+      setOrderMode("custom");
+      try {
+        localStorage.setItem(ORDER_MODE_KEY, "custom");
+      } catch {
+        // Applied for this visit only.
+      }
+    }
+  }
+
+  function dragHandleProps(id: string) {
+    return {
+      draggable: true,
+      onDragStart: (e: React.DragEvent) => {
+        setDraggedId(id);
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", id);
+      },
+      onDragEnd: () => {
+        setDraggedId(null);
+        setDropTargetId(null);
+      },
+    };
+  }
+
+  function dropTargetProps(id: string) {
+    return {
+      onDragOver: (e: React.DragEvent) => {
+        e.preventDefault();
+        if (dropTargetId !== id) setDropTargetId(id);
+      },
+      onDrop: (e: React.DragEvent) => {
+        e.preventDefault();
+        const fromId = e.dataTransfer.getData("text/plain") || draggedId;
+        setDraggedId(null);
+        setDropTargetId(null);
+        if (fromId) moveProject(fromId, id);
+      },
+    };
+  }
+
+  function pinButton(name: string, className?: string) {
+    const isPinned = pinnedSet.has(name);
+    return (
+      // Always on screen, in the same spot on every row: an outlined pin to pin,
+      // and the same pin filled blue once it is — never hover-only.
+      <button
+        type="button"
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          togglePin(name);
+        }}
+        aria-pressed={isPinned}
+        aria-label={isPinned ? `Unpin ${name}` : `Pin ${name} to the top`}
+        title={isPinned ? "Pinned to the top — click to unpin" : "Pin to the top"}
+        className={cn(
+          "inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full border transition-colors",
+          isPinned
+            ? "border-togo-blue bg-togo-blue text-white hover:bg-togo-blue-dark"
+            : "border-togo-border text-togo-muted hover:border-togo-blue hover:bg-togo-blue/10 hover:text-togo-blue",
+          className
+        )}
+      >
+        <Pin size={12} className={cn("-rotate-45", isPinned && "fill-current")} />
+      </button>
+    );
+  }
 
   function cancelBulkTimeline() {
     setBulkTimelineOpen(false);
@@ -696,11 +796,19 @@ export function ProjectsView({
               <IntentLink
                 key={name}
                 href={`/projects/${encodeURIComponent(name)}`}
-                className="card-hover flex flex-col gap-3 rounded-md border border-togo-border bg-togo-surface p-4 hover:border-togo-blue"
+                className={cn(
+                  "card-hover group flex flex-col gap-3 rounded-md border bg-togo-surface p-4 hover:border-togo-blue",
+                  pinnedSet.has(name)
+                    ? "border-togo-blue shadow-[inset_3px_0_0_var(--togo-blue)]"
+                    : "border-togo-border"
+                )}
               >
                 <div className="flex items-start justify-between gap-2">
-                  <div className="truncate font-bold text-togo-white" title={name}>
-                    {name}
+                  <div className="flex min-w-0 items-center gap-2">
+                    {pinButton(name)}
+                    <div className="truncate font-bold text-togo-white" title={name}>
+                      {name}
+                    </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5">
                     {blockerCount > 0 && (
@@ -820,8 +928,10 @@ export function ProjectsView({
                   key={name}
                   {...(reorderable ? dropTargetProps(name) : {})}
                   className={cn(
-                    "transition-colors hover:bg-[var(--togo-hover)]",
-                    draggedId === name && "opacity-40"
+                    "group transition-colors hover:bg-[var(--togo-hover)]",
+                    pinnedSet.has(name) && "bg-togo-blue/[0.06] shadow-[inset_3px_0_0_var(--togo-blue)]",
+                    draggedId === name && "opacity-40",
+                    dropTargetId === name && draggedId !== name && "shadow-[inset_0_2px_0_var(--togo-blue)]"
                   )}
                 >
                   {canBulk && (
@@ -843,25 +953,21 @@ export function ProjectsView({
                         <GripVertical size={14} />
                       </span>
                     ) : (
-                      <span
-                        title={
-                          orderMode === "custom"
-                            ? "Clear the column sort to reorder rows manually"
-                            : "Switch to Custom order to reorder rows manually"
-                        }
-                        className="inline-flex text-togo-border"
-                      >
+                      <span title="Clear the column sort to reorder rows manually" className="inline-flex text-togo-border">
                         <GripVertical size={14} />
                       </span>
                     )}
                   </td>
                   <td className="px-4 py-3">
-                    <IntentLink
-                      href={`/projects/${encodeURIComponent(name)}`}
-                      className="font-semibold text-togo-white transition-colors hover:text-togo-blue"
-                    >
-                      {name}
-                    </IntentLink>
+                    <div className="flex items-center gap-2">
+                      {pinButton(name)}
+                      <IntentLink
+                        href={`/projects/${encodeURIComponent(name)}`}
+                        className="font-semibold text-togo-white transition-colors hover:text-togo-blue"
+                      >
+                        {name}
+                      </IntentLink>
+                    </div>
                   </td>
                   {showPortal && (
                     <td className="px-4 py-3">
