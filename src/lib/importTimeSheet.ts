@@ -78,9 +78,28 @@ export function excelColumnName(index: number): string {
   return name;
 }
 
+/**
+ * Minutes in a cell Excel holds as a time of day or a duration — "2:00" typed
+ * into a cell becomes one — or null for an ordinary date.
+ *
+ * Excel stores those as a fraction of a day from its day zero (30 Dec 1899),
+ * and the reader turns that into a Date on that day. Measured from the same
+ * local day zero, the difference is the duration, including ones over 24 hours
+ * in a [h]:mm cell.
+ */
+export function excelTimeMinutes(cell: Date): number | null {
+  const minutes = Math.round((cell.getTime() - new Date(1899, 11, 30).getTime()) / 60000);
+  // Up to two days: a duration, not a calendar date that happens to be early.
+  return minutes >= 0 && minutes <= 48 * 60 ? minutes : null;
+}
+
 export function cellText(cell: unknown): string {
   if (cell === null || cell === undefined) return "";
-  if (cell instanceof Date) return cell.toDateString();
+  if (cell instanceof Date) {
+    const minutes = excelTimeMinutes(cell);
+    if (minutes !== null) return `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, "0")}`;
+    return cell.toDateString();
+  }
   return String(cell).trim();
 }
 
@@ -163,78 +182,161 @@ export function detectYear(rows: unknown[][], headerRowIndex: number): number | 
 
 // ---------------------------------------------------------------- cell parsing
 
+/**
+ * Month names and abbreviations, English and French — the team writes both.
+ * Keys are lowercase with accents removed, so "déc", "Déc." and "dec" all match.
+ */
 const MONTHS: Record<string, number> = {
-  jan: 1, january: 1,
-  feb: 2, february: 2,
-  mar: 3, march: 3,
-  apr: 4, april: 4,
-  may: 5,
-  jun: 6, june: 6,
-  jul: 7, july: 7,
-  aug: 8, august: 8,
-  sep: 9, sept: 9, september: 9,
-  oct: 10, october: 10,
-  nov: 11, november: 11,
-  dec: 12, december: 12,
+  jan: 1, janv: 1, january: 1, janvier: 1,
+  feb: 2, fev: 2, fevr: 2, february: 2, fevrier: 2,
+  mar: 3, march: 3, mars: 3,
+  apr: 4, avr: 4, april: 4, avril: 4,
+  may: 5, mai: 5,
+  jun: 6, june: 6, juin: 6,
+  jul: 7, juil: 7, july: 7, juillet: 7,
+  aug: 8, aou: 8, august: 8, aout: 8,
+  sep: 9, sept: 9, september: 9, septembre: 9,
+  oct: 10, october: 10, octobre: 10,
+  nov: 11, november: 11, novembre: 11,
+  dec: 12, december: 12, decembre: 12,
 };
 
+/** Which way round an all-number date like 3/4/2026 is read. */
+export type DateOrder = "mdy" | "dmy";
+
+/** `yyyy-mm-dd`, or null for a day that doesn't exist (Feb 30, month 13…). */
 function iso(year: number, month: number, day: number): string | null {
+  if (!Number.isInteger(year) || year < 1900 || year > 2100) return null;
   if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (check.getUTCMonth() !== month - 1) return null;
   return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
 }
 
+/** A two-digit year as 20xx; anything else as written. */
+const fullYear = (y: string) => (y.length === 2 ? 2000 + Number(y) : Number(y));
+
+function fromSerial(serial: number): string | null {
+  // An Excel serial date, but only in a plausible range — otherwise a bare
+  // number in this column is far more likely to be a stray value than a date
+  // in 1902. 20000 ≈ 1954, 60000 ≈ 2064.
+  if (serial < 20000 || serial > 60000) return null;
+  const d = new Date(Date.UTC(1899, 11, 30) + Math.round(serial) * 86400000);
+  return iso(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate());
+}
+
+function localIso(d: Date) {
+  return iso(d.getFullYear(), d.getMonth() + 1, d.getDate());
+}
+
 /**
- * A date cell to `yyyy-mm-dd`.
- *
- * `fallbackYear` covers the common case in these sheets: the cell says
- * "Jul 1 (Wed)" and the year lives in the subtitle, or nowhere at all.
+ * Lowercase, accents off, brackets, times and ordinals dropped: what's left is
+ * just the date's words and numbers. "Lundi 1er Décembre 2026 (semaine 49), 09:30"
+ * becomes "lundi 1 decembre 2026  ".
  */
-export function parseDateCell(cell: unknown, fallbackYear: number): string | null {
+function cleanDateText(text: string): string {
+  return text
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/t?\d{1,2}:\d{2}(:\d{2}(\.\d+)?)?\s*(am|pm|z)?/g, " ")
+    .replace(/(\d)(st|nd|rd|th|er|eme|e)\b/g, "$1")
+    .trim();
+}
+
+/** "d/m/y" and "m/d/y" shapes — two numbers first, optional year. */
+const NUMERIC_DATE = /^(\d{1,2})[-/.\s](\d{1,2})(?:[-/.\s](\d{2}|\d{4}))?$/;
+
+/**
+ * Whether a column of dates is written day-first or month-first, judged from
+ * the ones that can only be one: 14/12 is day-first, 12/14 month-first. Null
+ * when nothing in the column settles it.
+ */
+export function detectDateOrder(cells: unknown[]): DateOrder | null {
+  let dmy = 0;
+  let mdy = 0;
+  for (const cell of cells) {
+    if (typeof cell !== "string") continue;
+    const m = cleanDateText(cell).match(NUMERIC_DATE);
+    if (!m) continue;
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    if (a > 12 && b <= 12) dmy++;
+    else if (b > 12 && a <= 12) mdy++;
+  }
+  if (dmy === 0 && mdy === 0) return null;
+  return dmy >= mdy ? "dmy" : "mdy";
+}
+
+/**
+ * A date cell to `yyyy-mm-dd`, in whatever form someone typed it.
+ *
+ * - Real Excel dates, and Excel serial numbers (46370), as numbers or text.
+ * - Year first: 2026-12-14, 2026/12/14, 2026.12.14, 20261214, and ISO with a time.
+ * - Month names, English or French, either way round, with or without a
+ *   weekday, ordinal, punctuation or year: "Dec 14", "14-Dec-26",
+ *   "December 14th, 2026", "lundi 14 décembre 2026", "1er déc.".
+ * - All numbers: 14/12/2026, 12/14/2026, 14.12.26, 12-14. When the first
+ *   number is over 12 it must be the day, and the second over 12 the month.
+ *   Only a date that could be either (3/4/2026) is read by `order` — the
+ *   importer works that out from the rest of the column; month-first when
+ *   nothing says otherwise, matching how the hub shows dates ("Dec 14, 2026").
+ * - "today" and "yesterday" (also "aujourd'hui", "hier").
+ *
+ * `fallbackYear` is for a date written without one ("Jul 1 (Wed)").
+ */
+export function parseDateCell(cell: unknown, fallbackYear: number, order: DateOrder = "mdy"): string | null {
   if (cell === null || cell === undefined || cell === "") return null;
 
-  if (cell instanceof Date && !Number.isNaN(cell.getTime())) {
-    return iso(cell.getFullYear(), cell.getMonth() + 1, cell.getDate());
-  }
+  if (cell instanceof Date) return Number.isNaN(cell.getTime()) ? null : localIso(cell);
+  if (typeof cell === "number") return fromSerial(cell);
 
-  if (typeof cell === "number") {
-    // An Excel serial date, but only in a plausible range — otherwise a bare
-    // number in this column is far more likely to be a stray value than a date
-    // in 1902. 20000 ≈ 1954, 60000 ≈ 2064.
-    if (cell < 20000 || cell > 60000) return null;
-    const epoch = Date.UTC(1899, 11, 30);
-    const d = new Date(epoch + Math.round(cell) * 86400000);
-    return iso(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate());
-  }
-
-  // Drop the weekday in brackets: "Jul 1 (Wed)".
-  const text = String(cell).replace(/\([^)]*\)/g, " ").trim();
+  const text = cleanDateText(String(cell));
   if (text === "") return null;
 
-  const yearMatch = text.match(/\b(20\d{2})\b/);
-  const year = yearMatch ? Number(yearMatch[1]) : fallbackYear;
-
-  // "Jul 1", "July 1, 2026", "1 Jul"
-  const monthFirst = text.match(/\b([a-z]{3,9})\b[\s.]*(\d{1,2})\b/i);
-  if (monthFirst) {
-    const month = MONTHS[monthFirst[1].toLowerCase()];
-    if (month) return iso(year, month, Number(monthFirst[2]));
-  }
-  const dayFirst = text.match(/\b(\d{1,2})[\s.]*([a-z]{3,9})\b/i);
-  if (dayFirst) {
-    const month = MONTHS[dayFirst[2].toLowerCase()];
-    if (month) return iso(year, month, Number(dayFirst[1]));
+  // Words for relative days.
+  if (/^(today|aujourd'?hui)$/.test(text)) return localIso(new Date());
+  if (/^(yesterday|hier)$/.test(text)) {
+    const d = new Date();
+    d.setDate(d.getDate() - 1);
+    return localIso(d);
   }
 
-  // 2026-07-01
-  const ymd = text.match(/\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b/);
+  // A serial number that arrived as text.
+  if (/^\d{5}(\.\d+)?$/.test(text)) return fromSerial(Number(text));
+
+  // Year first: 2026-12-14, 2026/12/14, 2026.12.14 (and anything after it).
+  const ymd = text.match(/\b(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\b/);
   if (ymd) return iso(Number(ymd[1]), Number(ymd[2]), Number(ymd[3]));
+  const compact = text.match(/^(\d{4})(\d{2})(\d{2})$/);
+  if (compact) return iso(Number(compact[1]), Number(compact[2]), Number(compact[3]));
 
-  // 07/01/2026 — read month-first, matching how dates display elsewhere in the
-  // hub ("Aug 3, 2026"). A day-first sheet would need this changed.
-  const mdy = text.match(/\b(\d{1,2})[-/](\d{1,2})(?:[-/](\d{2,4}))?\b/);
-  if (mdy) {
-    const y = mdy[3] ? Number(mdy[3].length === 2 ? `20${mdy[3]}` : mdy[3]) : year;
-    return iso(y, Number(mdy[1]), Number(mdy[2]));
+  // A month name anywhere: take the day and year from the numbers around it.
+  const tokens = text.split(/[^a-z0-9]+/).filter(Boolean);
+  // The last month word, not the first: French Tuesday is "mar", which is also
+  // March — in "mar 14 déc" the month is the second one.
+  const isMonth = (t: string) => /^[a-z]+$/.test(t) && MONTHS[t] !== undefined;
+  const monthIndex = tokens.length - 1 - [...tokens].reverse().findIndex(isMonth);
+  if (tokens.some(isMonth)) {
+    const month = MONTHS[tokens[monthIndex]];
+    const numbers = tokens.filter((t) => /^\d+$/.test(t));
+    const year4 = numbers.find((n) => n.length === 4);
+    const rest = numbers.filter((n) => n !== year4 && n.length <= 2);
+    const day = rest[0];
+    if (!day) return null;
+    const year = year4 ? Number(year4) : rest[1] ? fullYear(rest[1]) : fallbackYear;
+    return iso(year, month, Number(day));
+  }
+
+  // All numbers: 14/12/2026, 12/14/2026, 14.12.26, 12-14.
+  const m = text.match(NUMERIC_DATE);
+  if (m) {
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    const year = m[3] ? fullYear(m[3]) : fallbackYear;
+    const dayFirst = a > 12 ? true : b > 12 ? false : order === "dmy";
+    return dayFirst ? iso(year, b, a) : iso(year, a, b);
   }
 
   return null;
@@ -243,6 +345,12 @@ export function parseDateCell(cell: unknown, fallbackYear: number): string | nul
 /** An hours cell to whole minutes. Returns null when it isn't a usable number. */
 export function parseHoursCell(cell: unknown): number | null {
   if (cell === null || cell === undefined || cell === "") return null;
+
+  // "2:00" typed into a cell Excel treated as a time.
+  if (cell instanceof Date) {
+    const minutes = excelTimeMinutes(cell);
+    return minutes ? minutes : null;
+  }
 
   if (typeof cell === "number") {
     return cell > 0 ? Math.round(cell * 60) : null;
@@ -302,6 +410,9 @@ export function parseSheet(
   const skipped: SkippedRow[] = [];
 
   const start = headerRowIndex >= 0 ? headerRowIndex + 1 : 0;
+  // Ambiguous dates (3/4) follow the rest of the column — see detectDateOrder.
+  const dateOrder =
+    mapping.date >= 0 ? detectDateOrder(grid.rows.slice(start).map((r) => (r || [])[mapping.date])) ?? "mdy" : "mdy";
 
   for (let i = start; i < grid.rows.length; i++) {
     const row = grid.rows[i] || [];
@@ -324,7 +435,7 @@ export function parseSheet(
       continue;
     }
 
-    const date = parseDateCell(dateCell, fallbackYear);
+    const date = parseDateCell(dateCell, fallbackYear, dateOrder);
     const durationMinutes = parseHoursCell(hoursCell);
 
     if (date && durationMinutes) {
