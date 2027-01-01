@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
-import { ClipboardList, Download, Keyboard, SearchX, UserPlus, X } from "lucide-react";
+import { ClipboardList, Download, FileDown, Keyboard, SearchX, Upload, UserPlus, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { DateRangePicker } from "@/components/ui/DateRangePicker";
 import { Select } from "@/components/ui/Input";
@@ -19,6 +19,9 @@ import { TableView, TRACKER_TOGGLEABLE, type TrackerSortKey } from "@/components
 import { CardView } from "@/components/tracker/CardView";
 import { UpdateModal } from "@/components/tracker/UpdateModal";
 import { UpdateDetailModal } from "@/components/tracker/UpdateDetailModal";
+import { UpdateImportModal } from "@/components/tracker/UpdateImportModal";
+import { MoreMenu } from "@/components/ui/MoreMenu";
+import { downloadDailyUpdateTemplate } from "@/lib/dailyUpdateSheet";
 import { can } from "@/lib/capabilities";
 import { Pagination } from "@/components/ui/Pagination";
 import { ColumnsMenu } from "@/components/ui/ColumnsMenu";
@@ -117,6 +120,7 @@ export default function TrackerPage() {
   const [loading, setLoading] = useState(!(cachedAtMount.me && cachedAtMount.members && cachedAtMount.projects));
   const [refreshing, setRefreshing] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [editingUpdate, setEditingUpdate] = useState<DailyUpdateItem | null>(null);
   const [viewingUpdate, setViewingUpdate] = useState<DailyUpdateItem | null>(null);
@@ -381,6 +385,11 @@ export default function TrackerPage() {
 
   const canLogOwn = can(currentUser.capabilities, "work.update.log");
   const canLogOthers = canLogOwn && can(currentUser.capabilities, "work.update.others");
+  // The spreadsheet import is narrower than the form on purpose: only the super
+  // admin gets the Member column (optional — blank is their own update). Users
+  // and admins import their own daily updates, so their template has no column
+  // for it at all.
+  const importForOthers = currentUser.isSuperAdmin && canLogOthers;
   // Admins and the super admin only — is_admin covers exactly those two. A
   // client can still see everyone's work through the engineer dropdown; they
   // just don't get the extra row, so their toolbar stays as it was.
@@ -431,6 +440,31 @@ export default function TrackerPage() {
               <Button size="sm" onClick={openLog}>
                 + Log update
               </Button>
+              {/* Many updates, on many dates, from one spreadsheet — used now
+                  and then, so tucked behind "⋯" rather than two more buttons. */}
+              <MoreMenu
+                label="More ways to log updates"
+                items={[
+                  {
+                    label: "Import from Excel",
+                    description: "Create updates for any number of dates at once",
+                    icon: Upload,
+                    onSelect: () => setImportOpen(true),
+                  },
+                  {
+                    label: "Download template",
+                    description: "The Excel file to fill in for importing",
+                    icon: FileDown,
+                    onSelect: () =>
+                      downloadDailyUpdateTemplate({
+                        includeMember: importForOthers,
+                        projects: projectNames,
+                        tasks: taskNames,
+                        members: members.map((m) => m.name),
+                      }),
+                  },
+                ]}
+              />
             </>
           )}
         </div>
@@ -650,6 +684,31 @@ export default function TrackerPage() {
         existingTasks={taskNames}
         allowMemberPick={modalMode === "add" && canLogOthers}
       />
+
+      {canLogOwn && (
+        <UpdateImportModal
+          open={importOpen}
+          onClose={() => setImportOpen(false)}
+          onImported={({ from, to }) => {
+            // Show what was just imported. If it's already in view, the range
+            // doesn't change and the effect won't refetch, so reload directly.
+            const from2 = from < dateFrom ? from : dateFrom;
+            const to2 = to > dateTo ? to : dateTo;
+            if (from2 === dateFrom && to2 === dateTo) {
+              loadUpdates();
+            } else {
+              setDateFrom(from2);
+              setDateTo(to2);
+              setDatePreset("custom");
+            }
+          }}
+          currentUser={currentUser}
+          members={members}
+          canLogOthers={importForOthers}
+          projects={projectNames}
+          tasks={taskNames}
+        />
+      )}
 
       <UpdateDetailModal
         open={!!viewingUpdate}
